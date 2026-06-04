@@ -233,86 +233,103 @@ class SaveImageEnhancedNode(ComfyNodeABC): # Inherit from ComfyNodeABC
             # Handle filename generation based on allow_overwrite setting
             if not allow_overwrite:
                 # --- New Logic for allow_overwrite=False ---
-                
+
                 if base_filename_prefix_for_batch is None:
                     # Fallback, should not happen if the check above passed
                     base_prefix = "ERROR_FALLBACK"
                 else:
                     base_prefix = base_filename_prefix_for_batch
-                
-                # If this is the very first image being processed in this node execution
-                if not has_done_initial_increment_check:
-                    # 1. Propose a base filename for the first image (usually the user's prefix)
-                    #    We assume the user's prefix might end in a number (like '000').
-                    proposed_first_filename_base = base_prefix
-                    sanitized_proposed_first = sanitize_filename(proposed_first_filename_base)
-                    
-                    debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False: Base prefix for batch: '{base_prefix}'")
-                    debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False: Sanitized proposed first filename base: '{sanitized_proposed_first}'")
-                    
-                    # 2. Use _increment_filename_if_needed to find the actual first unique filename
-                    #    This handles the case where '000.png' exists and finds '003.png' or whatever is next.
-                    actual_first_filename_with_ext = self._increment_filename_if_needed(
-                        sanitized_proposed_first, full_output_folder, ".png"
-                    )
-                    
-                    debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False: _increment_filename_if_needed returned: '{actual_first_filename_with_ext}'")
-                    
-                    # 3. Parse the actual filename returned to get the starting number, format, and prefix
-                    actual_first_filename_base, _ = os.path.splitext(actual_first_filename_with_ext)
-                    # Regex to find the numeric part at the end
-                    match = re.search(r'(\d+)$', actual_first_filename_base)
-                    if match:
-                        increment_start_number = int(match.group(1))
-                        increment_format_width = len(match.group(1))
-                        increment_prefix_part = actual_first_filename_base[:match.start()]
-                        debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False: Parsed increment_start_number: {increment_start_number}, format_width: {increment_format_width}, prefix_part: '{increment_prefix_part}'")
-                    else:
-                        # If the returned filename doesn't end in a number, 
-                        # we treat the whole name as the prefix and start counting from 0 or 1.
-                        # Let's append '_0' and try to increment that.
-                        logger.info(f"First filename '{actual_first_filename_base}' does not end with a number. Will append '_0' and increment.")
-                        increment_start_number = 0
-                        increment_format_width = 1 # Default width for appended number
-                        increment_prefix_part = f"{actual_first_filename_base}_"
-                        # We need to check again for uniqueness with the new base
-                        proposed_with_appended = f"{increment_prefix_part}{str(increment_start_number).zfill(increment_format_width)}"
-                        final_unique_with_appended = self._increment_filename_if_needed(
-                            proposed_with_appended, full_output_folder, ".png"
+
+                # If add_counter_suffix is False, just use the base prefix directly
+                # But we need to handle file conflicts - since allow_overwrite is False,
+                # we need to increment, but the user explicitly said not to add suffix.
+                # In this case, we'll just use the base prefix as-is and let the file
+                # be overwritten (this is a conflict in settings, but we prioritize
+                # the user's explicit intent to not have a suffix).
+                if not add_counter_suffix:
+                    debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=False: Using base prefix without suffix.")
+                    sanitized_filename = sanitize_filename(base_prefix)
+                    full_path_no_ext = os.path.join(full_output_folder, sanitized_filename)
+                    full_image_path = f"{full_path_no_ext}.png"
+                else:
+                    # add_counter_suffix is True - use the increment logic with counter_padding
+                    # If this is the very first image being processed in this node execution
+                    if not has_done_initial_increment_check:
+                        # 1. Propose a base filename for the first image (usually the user's prefix)
+                        #    We assume the user's prefix might end in a number (like '000').
+                        proposed_first_filename_base = base_prefix
+                        sanitized_proposed_first = sanitize_filename(proposed_first_filename_base)
+
+                        debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: Base prefix for batch: '{base_prefix}'")
+                        debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: Sanitized proposed first filename base: '{sanitized_proposed_first}'")
+                        debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: Using counter_padding: {counter_padding}")
+
+                        # 2. Use _increment_filename_if_needed to find the actual first unique filename
+                        #    This handles the case where '000.png' exists and finds '003.png' or whatever is next.
+                        actual_first_filename_with_ext = self._increment_filename_if_needed(
+                            sanitized_proposed_first, full_output_folder, ".png"
                         )
-                        # Re-parse
-                        final_base, _ = os.path.splitext(final_unique_with_appended)
-                        match_final = re.search(r'(\d+)$', final_base)
-                        if match_final:
-                            increment_start_number = int(match_final.group(1))
-                            increment_format_width = len(match_final.group(1))
-                            increment_prefix_part = final_base[:match_final.start()]
-                            debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False (after append): Parsed increment_start_number: {increment_start_number}, format_width: {increment_format_width}, prefix_part: '{increment_prefix_part}'")
+
+                        debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: _increment_filename_if_needed returned: '{actual_first_filename_with_ext}'")
+
+                        # 3. Parse the actual filename returned to get the starting number, format, and prefix
+                        actual_first_filename_base, _ = os.path.splitext(actual_first_filename_with_ext)
+                        # Regex to find the numeric part at the end
+                        match = re.search(r'(\d+)$', actual_first_filename_base)
+                        if match:
+                            increment_start_number = int(match.group(1))
+                            # Use counter_padding instead of the existing file's width!
+                            increment_format_width = counter_padding
+                            increment_prefix_part = actual_first_filename_base[:match.start()]
+                            debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: Parsed increment_start_number: {increment_start_number}, using counter_padding format_width: {increment_format_width}, prefix_part: '{increment_prefix_part}'")
                         else:
-                            # Should not happen if _increment_filename_if_needed works correctly
-                            logger.error(f"Could not parse number from final filename '{final_base}' after append. Using '_0' as final name base.")
+                            # If the returned filename doesn't end in a number,
+                            # we treat the whole name as the prefix and start counting from 0 or 1.
+                            # Let's append '_0' and try to increment that.
+                            logger.info(f"First filename '{actual_first_filename_base}' does not end with a number. Will append '_0' and increment.")
                             increment_start_number = 0
-                            increment_format_width = 1
+                            # Use counter_padding here too
+                            increment_format_width = counter_padding
                             increment_prefix_part = f"{actual_first_filename_base}_"
-                            
-                    # Mark that we've done the initial check
-                    has_done_initial_increment_check = True
-                
-                # --- For all images (including the first one after initial check) ---
-                # 4. Calculate the final filename for the current image based on its batch_number
-                #    and the starting number determined above.
-                current_image_number = increment_start_number + batch_number
-                formatted_current_number = str(current_image_number).zfill(increment_format_width)
-                final_filename_base = f"{increment_prefix_part}{formatted_current_number}"
-                
-                debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False: For batch_number {batch_number}, current_image_number: {current_image_number}, formatted: '{formatted_current_number}', final_filename_base: '{final_filename_base}'")
-                
-                # Sanitize the final base filename
-                sanitized_final_base = sanitize_filename(final_filename_base)
-                
-                # Construct full paths
-                full_path_no_ext = os.path.join(full_output_folder, sanitized_final_base)
-                full_image_path = f"{full_path_no_ext}.png" # Always save as PNG
+                            # We need to check again for uniqueness with the new base
+                            proposed_with_appended = f"{increment_prefix_part}{str(increment_start_number).zfill(increment_format_width)}"
+                            final_unique_with_appended = self._increment_filename_if_needed(
+                                proposed_with_appended, full_output_folder, ".png"
+                            )
+                            # Re-parse
+                            final_base, _ = os.path.splitext(final_unique_with_appended)
+                            match_final = re.search(r'(\d+)$', final_base)
+                            if match_final:
+                                increment_start_number = int(match_final.group(1))
+                                # Keep using counter_padding
+                                increment_format_width = counter_padding
+                                increment_prefix_part = final_base[:match_final.start()]
+                                debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True (after append): Parsed increment_start_number: {increment_start_number}, using counter_padding format_width: {increment_format_width}, prefix_part: '{increment_prefix_part}'")
+                            else:
+                                # Should not happen if _increment_filename_if_needed works correctly
+                                logger.error(f"Could not parse number from final filename '{final_base}' after append. Using '_0' as final name base.")
+                                increment_start_number = 0
+                                increment_format_width = counter_padding
+                                increment_prefix_part = f"{actual_first_filename_base}_"
+
+                        # Mark that we've done the initial check
+                        has_done_initial_increment_check = True
+
+                    # --- For all images (including the first one after initial check) ---
+                    # 4. Calculate the final filename for the current image based on its batch_number
+                    #    and the starting number determined above.
+                    current_image_number = increment_start_number + batch_number
+                    formatted_current_number = str(current_image_number).zfill(increment_format_width)
+                    final_filename_base = f"{increment_prefix_part}{formatted_current_number}"
+
+                    debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: For batch_number {batch_number}, current_image_number: {current_image_number}, formatted: '{formatted_current_number}', final_filename_base: '{final_filename_base}'")
+
+                    # Sanitize the final base filename
+                    sanitized_final_base = sanitize_filename(final_filename_base)
+
+                    # Construct full paths
+                    full_path_no_ext = os.path.join(full_output_folder, sanitized_final_base)
+                    full_image_path = f"{full_path_no_ext}.png" # Always save as PNG
                 
             else:
                 # --- Existing Logic for allow_overwrite=True or default behavior ---
