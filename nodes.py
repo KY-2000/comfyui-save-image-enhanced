@@ -39,6 +39,89 @@ class SaveImageEnhancedNode(ComfyNodeABC): # Inherit from ComfyNodeABC
         self.type = "output"
         self.compress_level = 4 # Default PNG compression level
 
+    @staticmethod
+    def _comfyui_dsl_to_strftime(dsl_format: str) -> str:
+        """
+        Converts ComfyUI Date/Time DSL format to Python strftime format.
+
+        ComfyUI DSL → strftime:
+        - dd → %d    (day with leading zero)
+        - MM → %m    (month with leading zero)
+        - yyyy → %Y  (4-digit year)
+        - yy   → %y  (2-digit year)
+        - HH → %H    (24-hour format with leading zero)
+        - hh → %I    (12-hour format with leading zero)
+        - mm → %M    (minutes with leading zero)
+        - ss → %S    (seconds with leading zero)
+
+        Note: Single-letter variants (d, M, h, m, s) use the same format as
+        double-letter for cross-platform compatibility (Windows doesn't support %-d).
+        """
+        import re
+
+        # Build a regex pattern that matches any of the DSL tokens
+        # Order matters! Match longer patterns first (yyyy before yy, etc.)
+        tokens = [
+            'yyyy', 'yy',
+            'MM', 'M',
+            'dd', 'd',
+            'HH', 'hh', 'h',
+            'mm', 'm',
+            'ss', 's',
+        ]
+
+        # Create mapping for replacements
+        token_to_strftime = {
+            'yyyy': '%Y',
+            'yy': '%y',
+            'MM': '%m',
+            'M': '%m',
+            'dd': '%d',
+            'd': '%d',
+            'HH': '%H',
+            'hh': '%I',
+            'h': '%I',
+            'mm': '%M',
+            'm': '%M',
+            'ss': '%S',
+            's': '%S',
+        }
+
+        # Create regex pattern - match any token as a whole word
+        # Sort by length descending to match longer tokens first
+        pattern = '|'.join(re.escape(token) for token in sorted(tokens, key=len, reverse=True))
+
+        def replace_match(match):
+            token = match.group(0)
+            return token_to_strftime.get(token, token)
+
+        # Use regex to replace all tokens in one pass
+        strftime_format = re.sub(pattern, replace_match, dsl_format)
+
+        return strftime_format
+
+    @staticmethod
+    def _resolve_date_placeholder(text: str) -> str:
+        """
+        Finds and replaces all %date:...% placeholders with actual date/time.
+
+        Supports ComfyUI DSL format codes (dd, MM, yyyy, HH, mm, ss, etc.)
+        Example:
+        - %date:dd-MM-yyyy% → 28-05-2026
+        - %date:yyyy/MM/dd HH:mm:ss% → 2026/05/28 19:30:00
+        """
+        import re
+
+        # Pattern to match %date:...%
+        pattern = r'%date:([^%]+)%'
+
+        def replace_date(match):
+            dsl_format = match.group(1)
+            strftime_format = SaveImageEnhancedNode._comfyui_dsl_to_strftime(dsl_format)
+            return time.strftime(strftime_format)
+
+        return re.sub(pattern, replace_date, text)
+
     @classmethod
     def INPUT_TYPES(s) -> InputTypeDict: # Use InputTypeDict for type hinting
         return {
@@ -53,6 +136,8 @@ class SaveImageEnhancedNode(ComfyNodeABC): # Inherit from ComfyNodeABC
             "optional": {
                 "caption_file_extension": (IO.STRING, {"default": ".txt", "tooltip": "The extension for the caption file."}),
                 "caption": (IO.STRING, {"forceInput": True, "multiline": True, "default": "", "tooltip": "Optional: String to save as a caption file alongside the image."}),
+                "batch_caption_mode": (IO.BOOLEAN, {"default": False, "tooltip": "If True, saves ONE caption file for the entire batch instead of one per image. Useful when all images in a batch share the same caption."}),
+                "caption_filename": (IO.STRING, {"default": "", "tooltip": "Custom filename for batch caption (when batch_caption_mode=True). If empty, uses the first image's filename with the caption extension."}),
             },
             "hidden": {
                 "prompt": "PROMPT", # Used for saving metadata in PNG
@@ -69,28 +154,36 @@ class SaveImageEnhancedNode(ComfyNodeABC): # Inherit from ComfyNodeABC
     CATEGORY: str = "Divergent Nodes 👽/Image" # New category for Divergent Nodes
     DESCRIPTION: str = "Saves the input images to a specified directory with optional caption and filename counter."
 
-    def save_images(self, images: torch.Tensor, output_folder: str, filename_prefix: str="ComfyUI_DN_%date:yyyy-MM-dd%", add_counter_suffix: bool=True, counter_padding: int=5, allow_overwrite: bool=False, prompt: Optional[Dict[str, Any]]=None, extra_pnginfo: Optional[Dict[str, Any]]=None, caption: Optional[str]=None, caption_file_extension: str=".txt") -> Tuple[str]:
+    def save_images(self, images: torch.Tensor, output_folder: str, filename_prefix: str="ComfyUI_DN_%date:yyyy-MM-dd%", add_counter_suffix: bool=True, counter_padding: int=5, allow_overwrite: bool=False, prompt: Optional[Dict[str, Any]]=None, extra_pnginfo: Optional[Dict[str, Any]]=None, caption: Optional[str]=None, caption_file_extension: str=".txt", batch_caption_mode: bool=False, caption_filename: str="") -> Tuple[str]:
         """
         Saves images with enhanced options.
         """
         debug_print(f"[DEBUG] [SaveImageEnhanced] save_images method called.")
-        full_output_folder = self._get_full_output_folder(output_folder)
+
+        # Ensure images is not empty to avoid index error
+        if not images.shape[0] > 0:
+            logger.error("❌ [SaveImageEnhanced] No images provided to the node. Please connect an image input.")
+            return ("ERROR: No images provided.",)
+
+        # Create a temporary PIL image from the first image in batch for variable resolution
+        temp_pil_image = tensor_to_pil(images[0])
+        if temp_pil_image is None:
+            logger.error("❌ [SaveImageEnhanced] Could not convert first tensor to PIL for folder path resolution.")
+            return ("ERROR: Could not convert image for folder path resolution.",)
+
+        full_output_folder = self._get_full_output_folder(output_folder, temp_pil_image, prompt, extra_pnginfo)
         debug_print(f"[DEBUG] [SaveImageEnhanced] Calculated full_output_folder: '{full_output_folder}'")
         os.makedirs(full_output_folder, exist_ok=True)
         logger.info(f"📁 [SaveImageEnhanced] Saving images to: {full_output_folder}")
 
         last_filename = ""
-        
+        first_image_base_path = None  # For batch caption mode
+
         # Use ComfyUI's path helper to get base filename and initial counter
         # We will modify the filename later based on add_counter_suffix
         # The counter returned here is based on existing files matching the prefix pattern
         # Strip leading/trailing whitespace from filename_prefix
         cleaned_filename_prefix = filename_prefix.strip()
-        
-        # Ensure images is not empty to avoid index error
-        if not images.shape[0] > 0:
-            logger.error("❌ [SaveImageEnhanced] No images provided to the node. Please connect an image input.")
-            return ("ERROR: No images provided.",)
 
         _, base_filename_without_counter, initial_counter, subfolder, _ = folder_paths.get_save_image_path(
             cleaned_filename_prefix, full_output_folder, images[0].shape[1], images[0].shape[0]
@@ -118,17 +211,14 @@ class SaveImageEnhancedNode(ComfyNodeABC): # Inherit from ComfyNodeABC
         # This is the prefix with all dynamic parts filled in, except the final counter.
         base_filename_prefix_for_batch = None
         if not allow_overwrite:
-            # Use a dummy PIL image (first one) to get base prefix, assuming 
-            # dimensions and prompts are the same for all in a batch for prefix calc.
-            if images.shape[0] > 0:
-                dummy_pil_image_for_prefix = tensor_to_pil(images[0])
-                if dummy_pil_image_for_prefix:
-                    base_filename_prefix_for_batch = self._get_base_filename_prefix(
-                        filename_prefix, dummy_pil_image_for_prefix, prompt, extra_pnginfo
-                    )
-                else:
-                    logger.error("❌ [SaveImageEnhanced] Could not convert first tensor to PIL for base prefix calculation.")
-                    base_filename_prefix_for_batch = "ERROR_BASE_PREFIX"
+            # Reuse the temp_pil_image created earlier for folder path resolution
+            if temp_pil_image:
+                base_filename_prefix_for_batch = self._get_base_filename_prefix(
+                    filename_prefix, temp_pil_image, prompt, extra_pnginfo
+                )
+            else:
+                logger.error("❌ [SaveImageEnhanced] Could not use temp_pil_image for base prefix calculation.")
+                base_filename_prefix_for_batch = "ERROR_BASE_PREFIX"
 
         # Use the original counter mechanism for other cases
         current_counter = initial_counter
@@ -143,86 +233,103 @@ class SaveImageEnhancedNode(ComfyNodeABC): # Inherit from ComfyNodeABC
             # Handle filename generation based on allow_overwrite setting
             if not allow_overwrite:
                 # --- New Logic for allow_overwrite=False ---
-                
+
                 if base_filename_prefix_for_batch is None:
                     # Fallback, should not happen if the check above passed
                     base_prefix = "ERROR_FALLBACK"
                 else:
                     base_prefix = base_filename_prefix_for_batch
-                
-                # If this is the very first image being processed in this node execution
-                if not has_done_initial_increment_check:
-                    # 1. Propose a base filename for the first image (usually the user's prefix)
-                    #    We assume the user's prefix might end in a number (like '000').
-                    proposed_first_filename_base = base_prefix
-                    sanitized_proposed_first = sanitize_filename(proposed_first_filename_base)
-                    
-                    debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False: Base prefix for batch: '{base_prefix}'")
-                    debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False: Sanitized proposed first filename base: '{sanitized_proposed_first}'")
-                    
-                    # 2. Use _increment_filename_if_needed to find the actual first unique filename
-                    #    This handles the case where '000.png' exists and finds '003.png' or whatever is next.
-                    actual_first_filename_with_ext = self._increment_filename_if_needed(
-                        sanitized_proposed_first, full_output_folder, ".png"
-                    )
-                    
-                    debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False: _increment_filename_if_needed returned: '{actual_first_filename_with_ext}'")
-                    
-                    # 3. Parse the actual filename returned to get the starting number, format, and prefix
-                    actual_first_filename_base, _ = os.path.splitext(actual_first_filename_with_ext)
-                    # Regex to find the numeric part at the end
-                    match = re.search(r'(\d+)$', actual_first_filename_base)
-                    if match:
-                        increment_start_number = int(match.group(1))
-                        increment_format_width = len(match.group(1))
-                        increment_prefix_part = actual_first_filename_base[:match.start()]
-                        debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False: Parsed increment_start_number: {increment_start_number}, format_width: {increment_format_width}, prefix_part: '{increment_prefix_part}'")
-                    else:
-                        # If the returned filename doesn't end in a number, 
-                        # we treat the whole name as the prefix and start counting from 0 or 1.
-                        # Let's append '_0' and try to increment that.
-                        logger.info(f"First filename '{actual_first_filename_base}' does not end with a number. Will append '_0' and increment.")
-                        increment_start_number = 0
-                        increment_format_width = 1 # Default width for appended number
-                        increment_prefix_part = f"{actual_first_filename_base}_"
-                        # We need to check again for uniqueness with the new base
-                        proposed_with_appended = f"{increment_prefix_part}{str(increment_start_number).zfill(increment_format_width)}"
-                        final_unique_with_appended = self._increment_filename_if_needed(
-                            proposed_with_appended, full_output_folder, ".png"
+
+                # If add_counter_suffix is False, just use the base prefix directly
+                # But we need to handle file conflicts - since allow_overwrite is False,
+                # we need to increment, but the user explicitly said not to add suffix.
+                # In this case, we'll just use the base prefix as-is and let the file
+                # be overwritten (this is a conflict in settings, but we prioritize
+                # the user's explicit intent to not have a suffix).
+                if not add_counter_suffix:
+                    debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=False: Using base prefix without suffix.")
+                    sanitized_filename = sanitize_filename(base_prefix)
+                    full_path_no_ext = os.path.join(full_output_folder, sanitized_filename)
+                    full_image_path = f"{full_path_no_ext}.png"
+                else:
+                    # add_counter_suffix is True - use the increment logic with counter_padding
+                    # If this is the very first image being processed in this node execution
+                    if not has_done_initial_increment_check:
+                        # 1. Propose a base filename for the first image (usually the user's prefix)
+                        #    We assume the user's prefix might end in a number (like '000').
+                        proposed_first_filename_base = base_prefix
+                        sanitized_proposed_first = sanitize_filename(proposed_first_filename_base)
+
+                        debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: Base prefix for batch: '{base_prefix}'")
+                        debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: Sanitized proposed first filename base: '{sanitized_proposed_first}'")
+                        debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: Using counter_padding: {counter_padding}")
+
+                        # 2. Use _increment_filename_if_needed to find the actual first unique filename
+                        #    This handles the case where '000.png' exists and finds '003.png' or whatever is next.
+                        actual_first_filename_with_ext = self._increment_filename_if_needed(
+                            sanitized_proposed_first, full_output_folder, ".png"
                         )
-                        # Re-parse
-                        final_base, _ = os.path.splitext(final_unique_with_appended)
-                        match_final = re.search(r'(\d+)$', final_base)
-                        if match_final:
-                            increment_start_number = int(match_final.group(1))
-                            increment_format_width = len(match_final.group(1))
-                            increment_prefix_part = final_base[:match_final.start()]
-                            debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False (after append): Parsed increment_start_number: {increment_start_number}, format_width: {increment_format_width}, prefix_part: '{increment_prefix_part}'")
+
+                        debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: _increment_filename_if_needed returned: '{actual_first_filename_with_ext}'")
+
+                        # 3. Parse the actual filename returned to get the starting number, format, and prefix
+                        actual_first_filename_base, _ = os.path.splitext(actual_first_filename_with_ext)
+                        # Regex to find the numeric part at the end
+                        match = re.search(r'(\d+)$', actual_first_filename_base)
+                        if match:
+                            increment_start_number = int(match.group(1))
+                            # Use counter_padding instead of the existing file's width!
+                            increment_format_width = counter_padding
+                            increment_prefix_part = actual_first_filename_base[:match.start()]
+                            debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: Parsed increment_start_number: {increment_start_number}, using counter_padding format_width: {increment_format_width}, prefix_part: '{increment_prefix_part}'")
                         else:
-                            # Should not happen if _increment_filename_if_needed works correctly
-                            logger.error(f"Could not parse number from final filename '{final_base}' after append. Using '_0' as final name base.")
+                            # If the returned filename doesn't end in a number,
+                            # we treat the whole name as the prefix and start counting from 0 or 1.
+                            # Let's append '_0' and try to increment that.
+                            logger.info(f"First filename '{actual_first_filename_base}' does not end with a number. Will append '_0' and increment.")
                             increment_start_number = 0
-                            increment_format_width = 1
+                            # Use counter_padding here too
+                            increment_format_width = counter_padding
                             increment_prefix_part = f"{actual_first_filename_base}_"
-                            
-                    # Mark that we've done the initial check
-                    has_done_initial_increment_check = True
-                
-                # --- For all images (including the first one after initial check) ---
-                # 4. Calculate the final filename for the current image based on its batch_number
-                #    and the starting number determined above.
-                current_image_number = increment_start_number + batch_number
-                formatted_current_number = str(current_image_number).zfill(increment_format_width)
-                final_filename_base = f"{increment_prefix_part}{formatted_current_number}"
-                
-                debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False: For batch_number {batch_number}, current_image_number: {current_image_number}, formatted: '{formatted_current_number}', final_filename_base: '{final_filename_base}'")
-                
-                # Sanitize the final base filename
-                sanitized_final_base = sanitize_filename(final_filename_base)
-                
-                # Construct full paths
-                full_path_no_ext = os.path.join(full_output_folder, sanitized_final_base)
-                full_image_path = f"{full_path_no_ext}.png" # Always save as PNG
+                            # We need to check again for uniqueness with the new base
+                            proposed_with_appended = f"{increment_prefix_part}{str(increment_start_number).zfill(increment_format_width)}"
+                            final_unique_with_appended = self._increment_filename_if_needed(
+                                proposed_with_appended, full_output_folder, ".png"
+                            )
+                            # Re-parse
+                            final_base, _ = os.path.splitext(final_unique_with_appended)
+                            match_final = re.search(r'(\d+)$', final_base)
+                            if match_final:
+                                increment_start_number = int(match_final.group(1))
+                                # Keep using counter_padding
+                                increment_format_width = counter_padding
+                                increment_prefix_part = final_base[:match_final.start()]
+                                debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True (after append): Parsed increment_start_number: {increment_start_number}, using counter_padding format_width: {increment_format_width}, prefix_part: '{increment_prefix_part}'")
+                            else:
+                                # Should not happen if _increment_filename_if_needed works correctly
+                                logger.error(f"Could not parse number from final filename '{final_base}' after append. Using '_0' as final name base.")
+                                increment_start_number = 0
+                                increment_format_width = counter_padding
+                                increment_prefix_part = f"{actual_first_filename_base}_"
+
+                        # Mark that we've done the initial check
+                        has_done_initial_increment_check = True
+
+                    # --- For all images (including the first one after initial check) ---
+                    # 4. Calculate the final filename for the current image based on its batch_number
+                    #    and the starting number determined above.
+                    current_image_number = increment_start_number + batch_number
+                    formatted_current_number = str(current_image_number).zfill(increment_format_width)
+                    final_filename_base = f"{increment_prefix_part}{formatted_current_number}"
+
+                    debug_print(f"[DEBUG] [SaveImageEnhanced] allow_overwrite=False, add_counter_suffix=True: For batch_number {batch_number}, current_image_number: {current_image_number}, formatted: '{formatted_current_number}', final_filename_base: '{final_filename_base}'")
+
+                    # Sanitize the final base filename
+                    sanitized_final_base = sanitize_filename(final_filename_base)
+
+                    # Construct full paths
+                    full_path_no_ext = os.path.join(full_output_folder, sanitized_final_base)
+                    full_image_path = f"{full_path_no_ext}.png" # Always save as PNG
                 
             else:
                 # --- Existing Logic for allow_overwrite=True or default behavior ---
@@ -299,39 +406,110 @@ class SaveImageEnhancedNode(ComfyNodeABC): # Inherit from ComfyNodeABC
                 continue # Try to save next image
 
             # Save caption if provided
-            if caption and caption_file_extension:
-                caption_filename = f"{full_path_no_ext}{caption_file_extension}"
+            # In batch_caption_mode, only save caption after processing all images
+            # Otherwise, save caption for each individual image
+            if caption and caption_file_extension and not batch_caption_mode:
+                caption_file_path = f"{full_path_no_ext}{caption_file_extension}"
                 try:
                     # Ensure caption is UTF-8 friendly
                     safe_caption = ensure_utf8_friendly(caption)
-                    with open(caption_filename, "w", encoding="utf-8") as f:
+                    with open(caption_file_path, "w", encoding="utf-8") as f:
                         f.write(safe_caption)
-                    logger.info(f"📄 [SaveImageEnhanced] Caption saved: {caption_filename}")
+                    logger.info(f"📄 [SaveImageEnhanced] Caption saved: {caption_file_path}")
                 except Exception as e:
-                    logger.error(f"❌ [SaveImageEnhanced] Error saving caption to '{caption_filename}'. Please check folder permissions. Error: {e}", exc_info=True)
+                    logger.error(f"❌ [SaveImageEnhanced] Error saving caption to '{caption_file_path}'. Please check folder permissions. Error: {e}", exc_info=True)
+
+            # Store the first image's base path for batch caption mode
+            if first_image_base_path is None:
+                first_image_base_path = full_path_no_ext
+
+        # Save batch caption (one file for entire batch)
+        if caption and caption_file_extension and batch_caption_mode:
+            if caption_filename:
+                # Use custom filename provided by user
+                batch_caption_path = os.path.join(full_output_folder, sanitize_filename(caption_filename))
+                # Add extension if not present
+                if not batch_caption_path.endswith(caption_file_extension):
+                    batch_caption_path += caption_file_extension
+            elif first_image_base_path:
+                # Use first image's base path
+                batch_caption_path = f"{first_image_base_path}{caption_file_extension}"
+            else:
+                # Fallback: should not happen if images were saved
+                logger.warning("⚠️ [SaveImageEnhanced] No images saved, cannot save batch caption.")
+                batch_caption_path = os.path.join(full_output_folder, f"batch_caption{caption_file_extension}")
+
+            try:
+                # Ensure caption is UTF-8 friendly
+                safe_caption = ensure_utf8_friendly(caption)
+                with open(batch_caption_path, "w", encoding="utf-8") as f:
+                    f.write(safe_caption)
+                logger.info(f"📄 [SaveImageEnhanced] Batch caption saved: {batch_caption_path}")
+            except Exception as e:
+                logger.error(f"❌ [SaveImageEnhanced] Error saving batch caption to '{batch_caption_path}'. Please check folder permissions. Error: {e}", exc_info=True)
 
         return (last_filename,)
 
-    def _get_full_output_folder(self, output_folder_input: str) -> str:
+    def _resolve_variables_in_path(self, path_template: str, pil_image: Image.Image,
+                                    prompt: Optional[Dict[str, Any]], extra_pnginfo: Optional[Dict[str, Any]]) -> str:
+        """
+        Resolves variables (date, dimensions, node values) in a path string.
+        Uses the same logic as _get_base_filename_prefix but for any path.
+        """
+        # Replace date placeholders using universal ComfyUI DSL resolver
+        resolved_path = self._resolve_date_placeholder(path_template)
+
+        # Replace image dimension placeholders
+        resolved_path = resolved_path.replace("%width%", str(pil_image.width))
+        resolved_path = resolved_path.replace("%height%", str(pil_image.height))
+
+        # Replace placeholders from other nodes (by ID and by title)
+        if prompt:
+            for node_id, node_data in prompt.items():
+                if isinstance(node_data, dict) and "inputs" in node_data:
+                    # Get node title from metadata if available
+                    node_title = node_data.get("_meta", {}).get("title", "")
+
+                    for input_name, input_value in node_data["inputs"].items():
+                        # Replace by ID: %1049.value%
+                        placeholder_id = f"%{node_id}.{input_name}%"
+                        if placeholder_id in resolved_path:
+                            resolved_path = resolved_path.replace(placeholder_id, str(input_value))
+
+                        # Replace by title: %VideoSeed.value%
+                        if node_title:
+                            placeholder_title = f"%{node_title}.{input_name}%"
+                            if placeholder_title in resolved_path:
+                                resolved_path = resolved_path.replace(placeholder_title, str(input_value))
+
+        return resolved_path
+
+    def _get_full_output_folder(self, output_folder_input: str, pil_image: Image.Image = None,
+                                prompt: Optional[Dict[str, Any]] = None, extra_pnginfo: Optional[Dict[str, Any]] = None) -> str:
         """
         Determines the full path for the output folder.
         If output_folder_input is an absolute path, use it directly.
         Otherwise, treat it as a subfolder relative to ComfyUI's output directory.
+        Now supports variable resolution in the folder path.
         """
         debug_print(f"[DEBUG] [SaveImageEnhanced] _get_full_output_folder called with: '{output_folder_input}'")
-        
+
         # Handle empty string explicitly to resolve to the base output directory
-        # Use self.output_dir directly to ensure it matches exactly what 
+        # Use self.output_dir directly to ensure it matches exactly what
         # folder_paths.get_save_image_path expects, including any trailing slashes.
         if output_folder_input == "":
             debug_print(f"[DEBUG] [SaveImageEnhanced] _get_full_output_folder: input was empty, returning self.output_dir: '{self.output_dir}'")
             return self.output_dir
-            
+
+        # Resolve variables if image and prompt are provided
+        if pil_image and prompt is not None:
+            output_folder_input = self._resolve_variables_in_path(output_folder_input, pil_image, prompt, extra_pnginfo)
+
         if os.path.isabs(output_folder_input):
             result = output_folder_input
         else:
             result = os.path.join(self.output_dir, output_folder_input)
-            
+
         # Normalize the path to ensure consistent representation (e.g., remove trailing slashes)
         # This might help with the comparison inside folder_paths.get_save_image_path
         result = os.path.normpath(result)
@@ -345,9 +523,8 @@ class SaveImageEnhancedNode(ComfyNodeABC): # Inherit from ComfyNodeABC
         except for the batch/counter number (%batch_num%).
         This is used when allow_overwrite is False to determine the base prefix to increment.
         """
-        # Replace date placeholders
-        filename = filename_prefix.replace("%date:yyyy-MM-dd%", time.strftime("%Y-%m-%d"))
-        filename = filename.replace("%date:yyyyMMdd_HHmmss%", time.strftime("%Y%m%d_%H%M%S"))
+        # Replace date placeholders using universal ComfyUI DSL resolver
+        filename = self._resolve_date_placeholder(filename_prefix)
 
         # Replace image dimension placeholders
         filename = filename.replace("%width%", str(pil_image.width))
@@ -358,14 +535,27 @@ class SaveImageEnhancedNode(ComfyNodeABC): # Inherit from ComfyNodeABC
         # numeric part of the final base prefix.
 
         # Replace placeholders from other nodes (e.g., %Empty Latent Image.width%)
+        # Supports both:
+        # - %NodeID.InputName% (by ID, e.g., %1049.value%)
+        # - %NodeTitle.InputName% (by title, e.g., %VideoSeed.value%)
         if prompt:
             for node_id, node_data in prompt.items():
                 if isinstance(node_data, dict) and "inputs" in node_data:
+                    # Get node title from metadata if available
+                    node_title = node_data.get("_meta", {}).get("title", "")
+
                     for input_name, input_value in node_data["inputs"].items():
-                        placeholder = f"%{node_id}.{input_name}%"
-                        if placeholder in filename:
-                            filename = filename.replace(placeholder, str(input_value))
-        
+                        # Replace by ID: %1049.value%
+                        placeholder_id = f"%{node_id}.{input_name}%"
+                        if placeholder_id in filename:
+                            filename = filename.replace(placeholder_id, str(input_value))
+
+                        # Replace by title: %VideoSeed.value%
+                        if node_title:
+                            placeholder_title = f"%{node_title}.{input_name}%"
+                            if placeholder_title in filename:
+                                filename = filename.replace(placeholder_title, str(input_value))
+
         debug_print(f"[DEBUG] [SaveImageEnhanced] _get_base_filename_prefix: input '{filename_prefix}' -> output '{filename}'")
         return filename
 
@@ -377,9 +567,8 @@ class SaveImageEnhancedNode(ComfyNodeABC): # Inherit from ComfyNodeABC
         Note: This method is not used in the main save_images loop anymore for the new logic,
         but is kept for potential future use or compatibility.
         """
-        # Replace date placeholders
-        filename = filename_prefix.replace("%date:yyyy-MM-dd%", time.strftime("%Y-%m-%d"))
-        filename = filename.replace("%date:yyyyMMdd_HHmmss%", time.strftime("%Y%m%d_%H%M%S"))
+        # Replace date placeholders using universal ComfyUI DSL resolver
+        filename = self._resolve_date_placeholder(filename_prefix)
 
         # Replace image dimension placeholders
         filename = filename.replace("%width%", str(pil_image.width))
@@ -392,15 +581,25 @@ class SaveImageEnhancedNode(ComfyNodeABC): # Inherit from ComfyNodeABC
         # this needs adjustment. For now, using global 'index'.
         filename = filename.replace("%batch_num%", str(index).zfill(5)) # Pad with zeros
 
-        # Replace placeholders from other nodes (e.g., %Empty Latent Image.width%)
+        # Replace placeholders from other nodes (by ID and by title)
         if prompt:
             for node_id, node_data in prompt.items():
                 if isinstance(node_data, dict) and "inputs" in node_data:
+                    # Get node title from metadata if available
+                    node_title = node_data.get("_meta", {}).get("title", "")
+
                     for input_name, input_value in node_data["inputs"].items():
-                        placeholder = f"%{node_id}.{input_name}%"
-                        if placeholder in filename:
-                            filename = filename.replace(placeholder, str(input_value))
-        
+                        # Replace by ID: %1049.value%
+                        placeholder_id = f"%{node_id}.{input_name}%"
+                        if placeholder_id in filename:
+                            filename = filename.replace(placeholder_id, str(input_value))
+
+                        # Replace by title: %VideoSeed.value%
+                        if node_title:
+                            placeholder_title = f"%{node_title}.{input_name}%"
+                            if placeholder_title in filename:
+                                filename = filename.replace(placeholder_title, str(input_value))
+
         # The counter suffix is now handled by the main loop's `current_counter`
         # and the `add_counter_suffix` logic.
         # This function now just prepares the base filename part.
